@@ -16,7 +16,7 @@
 
 # 改成你自己 GitHub 仓库里这个文件的 Raw 地址（用于“更新本脚本”）
 SCRIPT_URL="https://raw.githubusercontent.com/LLQ148/vps/main/lu.sh"
-VERSION="1.0.2"
+VERSION="1.0.3"
 
 LU_DIR=/etc/lu
 STATE=$LU_DIR/state
@@ -131,10 +131,9 @@ ipv4_addr() {
 }
 
 ipv6_addr() {
-  # 只取公网 IPv6（2 或 3 开头，scope global，非临时地址）
-  ip -6 addr show scope global 2>/dev/null \
-    | awk '/inet6/ && !/temporary/ && !/deprecated/ {print $2}' \
-    | cut -d/ -f1 | grep -E '^[23]' | awk 'NR==1'
+  # 只取公网 IPv6（2 或 3 开头，scope global，非临时地址）；没有就输出空，不算出错
+  { ip -6 addr show scope global 2>/dev/null || true; } \
+    | awk '/inet6/ && !/temporary/ && !/deprecated/ { split($2, a, "/"); if (!found && a[1] ~ /^[23]/) { print a[1]; found = 1 } }'
 }
 
 # 把 IPv6 地址加上方括号，IPv4 和域名原样返回
