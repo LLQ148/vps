@@ -16,7 +16,7 @@
 
 # 改成你自己 GitHub 仓库里这个文件的 Raw 地址（用于“更新本脚本”）
 SCRIPT_URL="https://raw.githubusercontent.com/LLQ148/vps/main/lu.sh"
-VERSION="1.0.1"
+VERSION="1.0.2"
 
 LU_DIR=/etc/lu
 STATE=$LU_DIR/state
@@ -134,7 +134,7 @@ ipv6_addr() {
   # 只取公网 IPv6（2 或 3 开头，scope global，非临时地址）
   ip -6 addr show scope global 2>/dev/null \
     | awk '/inet6/ && !/temporary/ && !/deprecated/ {print $2}' \
-    | cut -d/ -f1 | grep -E '^[23]' | head -n1
+    | cut -d/ -f1 | grep -E '^[23]' | awk 'NR==1'
 }
 
 # 把 IPv6 地址加上方括号，IPv4 和域名原样返回
@@ -378,7 +378,7 @@ EOF
 # ---------------------------------------------------------------------
 install_xray_core() {
   if [ -x "$XRAY_BIN" ]; then
-    info "Xray 已安装：$("$XRAY_BIN" version 2>/dev/null | head -n1)"
+    info "Xray 已安装：$("$XRAY_BIN" version 2>/dev/null | awk 'NR==1')"
     return 0
   fi
   say "安装 Xray（官方脚本）"
