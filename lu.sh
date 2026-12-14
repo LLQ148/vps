@@ -4,20 +4,12 @@
 #
 #  功能：swap、系统更新、新用户与 SSH 加固、防火墙、fail2ban、BBR、
 #        VLESS Reality、Hysteria2、套 Cloudflare 的 VLESS XHTTP、
-#        CF WARP 出站切换、节点链接（含 IPv6）、改端口、状态检查、
-#        收紧 SSH、卸载。
-#
-#  运行方式（先 sudo -i 切到 root）：
-#    bash <(curl -fsSL 你的脚本地址)
-#  装过一次后，直接输入 lu 打开菜单；lu links 看链接；lu status 看状态。
-#
-#  设计原则：出错立即停止该项操作；不上报任何数据；
-#            快捷命令 lu 只运行本机保存的副本，不会自动联网更新。
+#        CF WARP 出站（含荷兰 NAT64）与自定义地区落地切换、
+#        节点链接、改端口、状态检查、收紧 SSH、卸载。
 # =====================================================================
 
-# 改成你自己 GitHub 仓库里这个文件的 Raw 地址（用于“更新本脚本”）
 SCRIPT_URL="https://raw.githubusercontent.com/LLQ148/vps/main/lu.sh"
-VERSION="1.0.5"
+VERSION="1.0.7"
 
 LU_DIR=/etc/lu
 STATE=$LU_DIR/state
@@ -42,7 +34,6 @@ bad()  { printf '  %s[问题]%s %s\n' "$c_red" "$c_off" "$*"; }
 
 pause() { echo; read -r -p "按回车返回菜单……" _ || true; }
 
-# ask "提示" "默认值" → 输出用户输入（空则默认值）
 ask() {
   local prompt="$1" def="${2:-}" ans
   if [ -n "$def" ]; then
@@ -53,7 +44,6 @@ ask() {
   printf '%s' "${ans:-$def}"
 }
 
-# confirm "提示" → 只有输入 yes 才返回成功
 confirm_yes() {
   local ans
   read -r -p "$1 输入 yes 继续，其他任意键取消：" ans
@@ -110,7 +100,6 @@ valid_port() {
   [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
 }
 
-# port_in_use tcp|udp 端口
 port_in_use() {
   local flag=-ltn
   [ "$1" = "udp" ] && flag=-lun
@@ -132,12 +121,10 @@ ipv4_addr() {
 }
 
 ipv6_addr() {
-  # 只取公网 IPv6（2 或 3 开头，scope global，非临时地址）；没有就输出空，不算出错
   { ip -6 addr show scope global 2>/dev/null || true; } \
     | awk '/inet6/ && !/temporary/ && !/deprecated/ { split($2, a, "/"); if (!found && a[1] ~ /^[23]/) { print a[1]; found = 1 } }'
 }
 
-# 把 IPv6 地址加上方括号，IPv4 和域名原样返回
 host_fmt() {
   case "$1" in *:*) printf '[%s]' "$1" ;; *) printf '%s' "$1" ;; esac
 }
@@ -170,7 +157,7 @@ setup_swap() {
 }
 
 sys_update() {
-  say "更新系统并安装依赖（单核机器可能要几分钟，CPU 跑满属正常，请耐心等）"
+  say "更新系统并安装依赖"
   export DEBIAN_FRONTEND=noninteractive
   dpkg --configure -a
   apt-get update
@@ -244,7 +231,7 @@ findtime = 10m
 bantime  = 1h
 EOF
   systemctl enable fail2ban >/dev/null 2>&1 || true
-  systemctl restart fail2ban || warn "fail2ban 没起来，不影响使用，稍后可用 systemctl status fail2ban 查看。"
+  systemctl restart fail2ban || warn "fail2ban 没起来，不影响使用。"
 }
 
 valid_pubkey() {
@@ -256,11 +243,10 @@ ssh_base() {
   command -v ufw >/dev/null 2>&1 || apt-get -y install ufw
   command -v fail2ban-client >/dev/null 2>&1 || apt-get -y install fail2ban python3-systemd
 
-  local user port home key
-  local def
+  local user port home key def
   def=$(state_get SSH_USER); [ -n "$def" ] || def="lulongqiang"
   user=$(ask "新用户名" "$def")
-  printf '%s' "$user" | grep -Eq '^[a-z_][a-z0-9_-]{0,31}$' || die "用户名只能用小写字母、数字、下划线和连字符。"
+  printf '%s' "$user" | grep -Eq '^[a-z_][a-z0-9_-]{0,31}$' || die "用户名格式不对。"
 
   if id "$user" >/dev/null 2>&1; then
     info "用户 $user 已存在，继续使用。"
@@ -271,9 +257,9 @@ ssh_base() {
   usermod -aG sudo "$user"
 
   if passwd -S "$user" 2>/dev/null | awk '{print $2}' | grep -q '^P$'; then
-    info "$user 已设置过密码（sudo 时要用）。"
+    info "$user 已设置过密码。"
   else
-    info "给 $user 设置一个复杂密码（sudo 时要用，至少 10 位，输入时屏幕不显示）："
+    info "给 $user 设置一个复杂密码："
     until passwd "$user"; do warn "没设置成功，再来一次。"; done
   fi
 
@@ -284,13 +270,12 @@ ssh_base() {
     info "$user 已有 $(grep -c . "$home/.ssh/authorized_keys") 把公钥。"
     key=$(ask "再添加一把公钥就粘贴进来，不添加直接回车" "")
   else
-    info "在你电脑的 PowerShell 运行：type \$env:USERPROFILE\\.ssh\\id_ed25519.pub"
-    info "把整行（以 ssh-ed25519 开头）粘贴到这里："
+    info "请粘贴公钥（以 ssh-ed25519 开头）："
     key=$(ask "公钥" "")
-    [ -n "$key" ] || die "没有公钥就无法安全登录，已停止。"
+    [ -n "$key" ] || die "没有公钥无法安全登录，已停止。"
   fi
   if [ -n "$key" ]; then
-    valid_pubkey "$key" || die "公钥格式不对，必须以 ssh-ed25519 等开头（常见问题：开头被截掉）。"
+    valid_pubkey "$key" || die "公钥格式不对。"
     grep -qxF "$key" "$home/.ssh/authorized_keys" || printf '%s\n' "$key" >> "$home/.ssh/authorized_keys"
   fi
   chown -R "$user:$user" "$home/.ssh"
@@ -301,13 +286,11 @@ ssh_base() {
   port=$(ask "新的 SSH 端口" "$def")
   valid_port "$port" || die "端口不对：$port"
 
-  say "修改 SSH 配置（过渡期 22 和 $port 都能登录）"
   cp -f "$SSHD_CONF" "${SSHD_CONF}.lu.bak"
   sshd_ports 22 "$port"
   sshd_set PubkeyAuthentication yes
   sshd_apply
 
-  say "防火墙"
   ufw default deny incoming >/dev/null
   ufw default allow outgoing >/dev/null
   ufw allow 22/tcp >/dev/null
@@ -317,24 +300,11 @@ ssh_base() {
     case "$p" in /*) ;; *) ufw allow "$p" >/dev/null ;; esac
   done
   ufw --force enable >/dev/null
-  info "ufw 已启用：放行 22/tcp、$port/tcp 和已装节点的端口。"
-
-  say "fail2ban（防暴力破解）"
   write_fail2ban "22,$port"
 
   state_set SSH_USER "$user"
   state_set SSH_PORT "$port"
-
-  local myip
-  myip=$(ipv4_addr); [ -n "$myip" ] || myip=$(ipv6_addr); [ -n "$myip" ] || myip="服务器IP"
-  cat <<EOF
-
-${c_cyn}现在先别关这个窗口！另开一个 PowerShell 测试：${c_off}
-  ssh -p $port $user@$myip
-  sudo whoami
-要求：不问服务器密码就能登录；sudo whoami 输出 root。
-两条都满足后，再用菜单里的“收紧 SSH”关掉 22 端口、root 登录和密码登录。
-EOF
+  info "SSH 加固与防火墙配置完成。"
 }
 
 ssh_lockdown() {
@@ -343,17 +313,9 @@ ssh_lockdown() {
   user=$(state_get SSH_USER); port=$(state_get SSH_PORT)
   [ -n "$user" ] && [ -n "$port" ] || die "请先完成“系统初始化 + SSH 加固”。"
   home=$(getent passwd "$user" | cut -d: -f6)
-  [ -s "$home/.ssh/authorized_keys" ] || die "$user 没有公钥，收紧后会无法登录，已停止。"
+  [ -s "$home/.ssh/authorized_keys" ] || die "$user 没有公钥，已停止。"
 
-  cat <<EOF
-将要做的改动：
-- 只保留 SSH 端口 $port，关闭 22
-- 禁止 root 登录
-- 禁止密码登录，只能用密钥
-以后登录：ssh -p $port $user@服务器IP
-确认你已经在另一个窗口用 $user 登录成功、并且 sudo whoami 输出 root。
-EOF
-  confirm_yes "确认收紧？" || { info "已取消。"; return 0; }
+  confirm_yes "确认关闭 22 端口并禁止密码登录？" || { info "已取消。"; return 0; }
 
   cp -f "$SSHD_CONF" "${SSHD_CONF}.lu.bak"
   sshd_ports "$port"
@@ -365,12 +327,11 @@ EOF
   fw_delete 22/tcp
   write_fail2ban "$port"
   state_set LOCKED 1
-  info "完成。另开窗口验证：$user 能登录，root 登录被拒绝。"
-  info "万一进不去，用服务商后台的网页控制台（VNC / View Console）登录修复。"
+  info "已完成 SSH 收紧。"
 }
 
 # ---------------------------------------------------------------------
-# Xray 公共部分（每个节点一个独立服务，一个配错不影响其他）
+# Xray 公共部分
 # ---------------------------------------------------------------------
 install_xray_core() {
   if [ -x "$XRAY_BIN" ]; then
@@ -389,7 +350,6 @@ prepare_lu_dir() {
   chmod 750 "$LU_DIR"
 }
 
-# write_unit 名称 配置文件 描述
 write_unit() {
   cat > "/etc/systemd/system/$1.service" <<EOF
 [Unit]
@@ -432,7 +392,6 @@ start_unit() {
   fi
 }
 
-# 解析 xray x25519 的输出（兼容新旧两种格式）
 parse_x25519() {
   if [ "$2" = "private" ]; then
     printf '%s\n' "$1" | awk -F': *' 'tolower($1) ~ /private/ {print $2; exit}'
@@ -441,28 +400,20 @@ parse_x25519() {
   fi
 }
 
-# 生成 Xray 的 outbounds JSON 片段（支持直连和 CF WARP）
+# 生成 Xray 的 outbounds JSON 片段（支持直连、CF WARP、荷兰 WARP、自定义落地）
 xray_outbound_json() {
-  local mode endpoint priv v4 v6
+  local mode
   mode=$(state_get WARP_MODE)
-  priv=$(state_get WARP_PRIV)
-  v4=$(state_get WARP_V4)
-  v6=$(state_get WARP_V6)
 
-  if [ -z "$mode" ] || [ "$mode" = "direct" ] || [ -z "$priv" ]; then
+  if { [ "$mode" = "warp" ] || [ "$mode" = "warp-nl" ]; } && [ -n "$(state_get WARP_PRIV)" ]; then
+    local priv v4 v6 endpoint
+    priv=$(state_get WARP_PRIV); v4=$(state_get WARP_V4); v6=$(state_get WARP_V6)
+    if [ "$mode" = "warp-nl" ]; then
+      endpoint="[2a02:898:146:64::a29f:c702]:2408"
+    else
+      endpoint="engage.cloudflareclient.com:2408"
+    fi
     cat <<EOF
-  "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
-EOF
-    return 0
-  fi
-
-  case "$mode" in
-    warp-us) endpoint="[2602:fc59:b0:64::a29f:c702]:2408" ;;
-    warp-nl) endpoint="[2a02:898:146:64::a29f:c702]:2408" ;;
-    *)       endpoint="engage.cloudflareclient.com:2408" ;;
-  esac
-
-  cat <<EOF
   "outbounds": [
     {
       "protocol": "wireguard",
@@ -481,6 +432,44 @@ EOF
     },
     { "protocol": "freedom", "tag": "direct" }
   ]
+EOF
+    return 0
+  fi
+
+  if [ "$mode" = "custom" ] && [ -n "$(state_get OUT_HOST)" ]; then
+    local proto host port user pass auth_json
+    proto=$(state_get OUT_PROTO); [ -n "$proto" ] || proto="socks"
+    host=$(state_get OUT_HOST)
+    port=$(state_get OUT_PORT)
+    user=$(state_get OUT_USER)
+    pass=$(state_get OUT_PASS)
+    if [ -n "$user" ]; then
+      auth_json=", \"users\": [ { \"user\": \"$user\", \"pass\": \"$pass\" } ]"
+    else
+      auth_json=""
+    fi
+    cat <<EOF
+  "outbounds": [
+    {
+      "protocol": "$proto",
+      "tag": "custom-out",
+      "settings": {
+        "servers": [
+          {
+            "address": "$host",
+            "port": $port$auth_json
+          }
+        ]
+      }
+    },
+    { "protocol": "freedom", "tag": "direct" }
+  ]
+EOF
+    return 0
+  fi
+
+  cat <<EOF
+  "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
 EOF
 }
 
@@ -544,7 +533,7 @@ install_reality() {
     state_set REALITY_PUB "$pub"
     state_set REALITY_SID "$(rand_hex 8)"
   else
-    info "沿用已有的 UUID 和密钥（客户端只需要改端口或 SNI）。"
+    info "沿用已有的 UUID 和密钥。"
   fi
   state_set REALITY_PORT "$port"
   state_set REALITY_SNI "$sni"
@@ -561,53 +550,90 @@ install_reality() {
 }
 
 # ---------------------------------------------------------------------
-# Hysteria2
+# Hysteria2（严格 YAML 格式，带安全双引号转义）
 # ---------------------------------------------------------------------
 hy2_config() {
-  local mode endpoint priv v4 v6
+  local mode
   mode=$(state_get WARP_MODE)
-  priv=$(state_get WARP_PRIV)
-  v4=$(state_get WARP_V4)
-  v6=$(state_get WARP_V6)
 
   cat > "$HY2_DIR/config.yaml" <<EOF
-listen: :$(state_get HY2_PORT)
+listen: ":$(state_get HY2_PORT)"
 tls:
-  cert: $HY2_DIR/server.crt
-  key: $HY2_DIR/server.key
+  cert: "$HY2_DIR/server.crt"
+  key: "$HY2_DIR/server.key"
 auth:
   type: password
-  password: $(state_get HY2_PASS)
+  password: "$(state_get HY2_PASS)"
 masquerade:
   type: proxy
   proxy:
-    url: https://$(state_get HY2_SNI)
+    url: "https://$(state_get HY2_SNI)"
     rewriteHost: true
 EOF
 
-  if [ -n "$mode" ] && [ "$mode" != "direct" ] && [ -n "$priv" ]; then
-    case "$mode" in
-      warp-us) endpoint="[2602:fc59:b0:64::a29f:c702]:2408" ;;
-      warp-nl) endpoint="[2a02:898:146:64::a29f:c702]:2408" ;;
-      *)       endpoint="engage.cloudflareclient.com:2408" ;;
-    esac
+  if { [ "$mode" = "warp" ] || [ "$mode" = "warp-nl" ]; } && [ -n "$(state_get WARP_PRIV)" ]; then
+    local priv v4 v6 endpoint
+    priv=$(state_get WARP_PRIV); v4=$(state_get WARP_V4); v6=$(state_get WARP_V6)
+    if [ "$mode" = "warp-nl" ]; then
+      endpoint="[2a02:898:146:64::a29f:c702]:2408"
+    else
+      endpoint="engage.cloudflareclient.com:2408"
+    fi
     cat >> "$HY2_DIR/config.yaml" <<EOF
 outbounds:
   - name: warp-out
     type: wireguard
     wireguard:
-      privateKey: $priv
+      privateKey: "$priv"
       peers:
-        - publicKey: bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
-          endpoint: $endpoint
+        - publicKey: "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo="
+          endpoint: "$endpoint"
       addresses:
-        - $v4/32
-        - $v6/128
+        - "$v4/32"
+        - "$v6/128"
       mtu: 1280
 acl:
   inline:
     - warp-out(all)
 EOF
+  elif [ "$mode" = "custom" ] && [ -n "$(state_get OUT_HOST)" ]; then
+    local proto host port user pass
+    proto=$(state_get OUT_PROTO); [ -n "$proto" ] || proto="socks"
+    host=$(state_get OUT_HOST); port=$(state_get OUT_PORT)
+    user=$(state_get OUT_USER); pass=$(state_get OUT_PASS)
+    if [ "$proto" = "http" ]; then
+      local auth_str=""
+      [ -n "$user" ] && auth_str="${user}:${pass}@"
+      cat >> "$HY2_DIR/config.yaml" <<EOF
+outbounds:
+  - name: custom-out
+    type: http
+    http:
+      url: "http://${auth_str}${host}:${port}"
+acl:
+  inline:
+    - custom-out(all)
+EOF
+    else
+      cat >> "$HY2_DIR/config.yaml" <<EOF
+outbounds:
+  - name: custom-out
+    type: socks5
+    socks5:
+      addr: "${host}:${port}"
+EOF
+      if [ -n "$user" ]; then
+        cat >> "$HY2_DIR/config.yaml" <<EOF
+      username: "$user"
+      password: "$pass"
+EOF
+      fi
+      cat >> "$HY2_DIR/config.yaml" <<EOF
+acl:
+  inline:
+    - custom-out(all)
+EOF
+    fi
   fi
 
   if id hysteria >/dev/null 2>&1; then
@@ -636,7 +662,6 @@ install_hy2() {
     openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
       -keyout "$HY2_DIR/server.key" -out "$HY2_DIR/server.crt" -subj "/CN=$sni" \
       -addext "subjectAltName=DNS:$sni" -days 3650 2>/dev/null
-    info "已生成自签证书（10 年，含 subjectAltName）。客户端如果固定过旧证书，需要重新获取。"
   fi
   if ! printf '%s' "$(state_get HY2_PASS)" | grep -Eq '^[0-9a-f]{16,}$'; then
     state_set HY2_PASS "$(rand_hex 12)"
@@ -674,7 +699,7 @@ paste_pem() {
     case "$line" in *-----END*) break ;; esac
   done
   if ! grep -q -- "-----BEGIN" "$tmp" || ! grep -q -- "-----END" "$tmp"; then
-    rm -f "$tmp"; die "$label 不完整，没读到 BEGIN 和 END 两行。"
+    rm -f "$tmp"; die "$label 不完整。"
   fi
   install -o root -g "$(nogroup)" -m 640 "$tmp" "$file"
   rm -f "$tmp"
@@ -710,16 +735,8 @@ EOF
 }
 
 install_cf() {
-  say "安装 CF 节点（VLESS + XHTTP + TLS，经 Cloudflare 中转）"
-  cat <<EOF
-准备工作（在 Cloudflare 后台）：
-1. DNS 加一条 A 记录（如 hd）指向本机 IPv4，橙色云朵打开；
-     只有 IPv6 的机器就加 AAAA 记录指向本机 IPv6。
-2. SSL/TLS 模式设为“完全（严格）”。
-3. SSL/TLS → 源服务器 → 创建证书（保持默认），页面先别关。
-注意：用 Cloudflare 跑代理违反它的服务条款，账号有被封的可能。
-EOF
-  confirm_yes "准备好了吗？" || { info "已取消。"; return 0; }
+  say "安装 CF 节点（VLESS + XHTTP + TLS）"
+  confirm_yes "确认已在 Cloudflare 配置好域名和源证书？" || { info "已取消。"; return 0; }
   install_xray_core
   prepare_lu_dir
 
@@ -754,11 +771,10 @@ EOF
   if [ -n "$old" ] && [ "$old" != "$port" ]; then fw_delete "$old/tcp"; fi
   fw_allow "$port/tcp"
   start_unit lu-cf
-  info "关掉代理用浏览器打开 https://$domain:$port$(state_get CF_PATH) ，显示 404 或空白说明通了；显示 CF 错误页 521/522/525 见教程排障表。"
 }
 
 # ---------------------------------------------------------------------
-# Cloudflare WARP 出站配置与切换
+# 出站管理（直连 / CF WARP / 荷兰 WARP / 自定义地区落地）
 # ---------------------------------------------------------------------
 register_warp() {
   if [ -n "$(state_get WARP_PRIV)" ] && [ -n "$(state_get WARP_V4)" ]; then
@@ -766,73 +782,66 @@ register_warp() {
     return 0
   fi
   say "向 Cloudflare 注册免费 WARP 账号"
-  command -v python3 >/dev/null 2>&1 || apt-get -y install python3
-
-  local priv pub res v4 v6
-  if [ -x "$XRAY_BIN" ]; then
-    local out
-    out=$("$XRAY_BIN" x25519)
-    priv=$(parse_x25519 "$out" private)
-    pub=$(parse_x25519 "$out" public)
-  else
-    local kp
-    kp=$(python3 -c "
-import base64
-from cryptography.hazmat.primitives.asymmetric import x25519
-from cryptography.hazmat.primitives import serialization
-k = x25519.X25519PrivateKey.generate()
-priv = base64.b64encode(k.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())).decode()
-pub = base64.b64encode(k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode()
-print(priv, pub)
-" 2>/dev/null) || die "生成密钥失败，请先安装任意一个节点（如 Reality 或 Hy2）。"
-    priv=$(printf '%s' "$kp" | awk '{print $1}')
-    pub=$(printf '%s' "$kp" | awk '{print $2}')
+  local arch wgcf_ver tmpdir priv v4 v6
+  case "$(uname -m)" in
+    x86_64|amd64)  arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *) die "不支持的 CPU 架构：$(uname -m)" ;;
+  esac
+  wgcf_ver="2.2.22"
+  tmpdir=$(mktemp -d)
+  curl -fsSL "https://github.com/ViRb3/wgcf/releases/download/v${wgcf_ver}/wgcf_${wgcf_ver}_linux_${arch}" -o "$tmpdir/wgcf" \
+    || { rm -rf "$tmpdir"; die "下载 wgcf 失败，请检查网络连接。"; }
+  chmod +x "$tmpdir/wgcf"
+  (
+    cd "$tmpdir"
+    ./wgcf register --accept-tos >/dev/null 2>&1
+    ./wgcf generate >/dev/null 2>&1
+  )
+  if [ -f "$tmpdir/wgcf-profile.conf" ]; then
+    priv=$(awk -F' *= *' '/^PrivateKey/{print $2; exit}' "$tmpdir/wgcf-profile.conf")
+    v4=$(awk -F' *= *' '/^Address/{print $2}' "$tmpdir/wgcf-profile.conf" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+    v6=$(awk -F' *= *' '/^Address/{print $2}' "$tmpdir/wgcf-profile.conf" | grep -oE '[0-9a-fA-F:]+:[0-9a-fA-F:]+' | head -n1)
   fi
-  [ -n "$priv" ] && [ -n "$pub" ] || die "WARP 密钥生成失败。"
-
-  # 优先调用新版 Cloudflare 客户端注册端点 (v0a4005)
-  res=$(curl -sS -X POST "https://api.cloudflareclient.com/v0a4005/reg" \
-    -H "User-Agent: 1.1.1.1/6.81" \
-    -H "CF-Client-Version: a-6.81-4005" \
-    -H "Content-Type: application/json; charset=UTF-8" \
-    -d "{\"key\":\"${pub}\",\"install_id\":\"\",\"fcm_token\":\"\",\"tos\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"type\":\"Android\",\"model\":\"PC\",\"locale\":\"en_US\"}" 2>/dev/null || true)
-
-  v4=$(printf '%s' "$res" | python3 -c "import sys,json; print(json.load(sys.stdin)['config']['interface']['addresses']['v4'])" 2>/dev/null || true)
-  v6=$(printf '%s' "$res" | python3 -c "import sys,json; print(json.load(sys.stdin)['config']['interface']['addresses']['v6'])" 2>/dev/null || true)
-
-  # 若直连注册接口被 Cloudflare 限流，自动降级使用官方 wgcf 工具注册
-  if [ -z "$v4" ] || [ -z "$v6" ]; then
-    warn "直连 API 注册受限，正在尝试通过 wgcf 工具注册..."
-    local arch wgcf_ver tmpdir
-    case "$(uname -m)" in
-      x86_64|amd64)  arch="amd64" ;;
-      aarch64|arm64) arch="arm64" ;;
-      *) die "不支持的 CPU 架构：$(uname -m)" ;;
-    esac
-    wgcf_ver="2.2.22"
-    tmpdir=$(mktemp -d)
-    if curl -fsSL "https://github.com/ViRb3/wgcf/releases/download/v${wgcf_ver}/wgcf_${wgcf_ver}_linux_${arch}" -o "$tmpdir/wgcf"; then
-      chmod +x "$tmpdir/wgcf"
-      (
-        cd "$tmpdir"
-        ./wgcf register --accept-tos >/dev/null 2>&1
-        ./wgcf generate >/dev/null 2>&1
-      )
-      if [ -f "$tmpdir/wgcf-profile.conf" ]; then
-        priv=$(awk -F' *= *' '/^PrivateKey/{print $2; exit}' "$tmpdir/wgcf-profile.conf")
-        v4=$(awk -F' *= *' '/^Address/{print $2}' "$tmpdir/wgcf-profile.conf" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
-        v6=$(awk -F' *= *' '/^Address/{print $2}' "$tmpdir/wgcf-profile.conf" | grep -oE '[0-9a-fA-F:]+:[0-9a-fA-F:]+' | head -n1)
-      fi
-    fi
-    rm -rf "$tmpdir"
-  fi
-
-  [ -n "$v4" ] && [ -n "$v6" ] && [ -n "$priv" ] || die "WARP 账号注册失败，请检查 VPS 网络连接或稍后再试。"
+  rm -rf "$tmpdir"
+  [ -n "$v4" ] && [ -n "$v6" ] && [ -n "$priv" ] || die "WARP 账号注册失败。"
 
   state_set WARP_PRIV "$priv"
   state_set WARP_V4 "$v4"
   state_set WARP_V6 "$v6"
-  info "WARP 账号注册成功（内网 IP：$v4 / $v6）。"
+  info "WARP 账号注册成功（内网 IP：$v4）。"
+}
+
+setup_custom_outbound() {
+  say "配置自定义地区落地代理（SOCKS5 / HTTP）"
+  local proto host port user pass
+  proto=$(ask "协议类型（socks 或 http）" "$(state_get OUT_PROTO)")
+  [ -n "$proto" ] || proto="socks"
+  case "$proto" in
+    socks|socks5) proto="socks" ;;
+    http) proto="http" ;;
+    *) die "协议只能填 socks 或 http" ;;
+  esac
+
+  host=$(ask "落地代理 IP 或域名" "$(state_get OUT_HOST)")
+  [ -n "$host" ] || die "地址不能为空。"
+
+  port=$(ask "落地代理端口" "$(state_get OUT_PORT)")
+  valid_port "$port" || die "端口不对：$port"
+
+  user=$(ask "用户名（无认证直接回车）" "$(state_get OUT_USER)")
+  if [ -n "$user" ]; then
+    pass=$(ask "密码" "$(state_get OUT_PASS)")
+  else
+    pass=""
+  fi
+
+  state_set OUT_PROTO "$proto"
+  state_set OUT_HOST "$host"
+  state_set OUT_PORT "$port"
+  state_set OUT_USER "$user"
+  state_set OUT_PASS "$pass"
+  state_set WARP_MODE "custom"
 }
 
 reload_all_nodes() {
@@ -856,15 +865,17 @@ reload_all_nodes() {
 }
 
 manage_warp_out() {
-  say "配置 / 切换 CF 出站 (WARP)"
-  local cur
+  say "配置 / 切换节点出站出口"
+  local cur extra=""
   cur=$(state_get WARP_MODE); [ -n "$cur" ] || cur="direct"
-  info "当前全局出站模式：$cur"
+  [ "$cur" = "custom" ] && extra=" ($(state_get OUT_PROTO)://$(state_get OUT_HOST):$(state_get OUT_PORT))"
+  info "当前全局出站模式：$cur$extra"
+  warn "注意：切换前请先在客户端断开代理（或切为直连），否则重启节点时 SSH 会断开！"
   echo
   echo "  1. 直连出站（direct —— 恢复 VPS 原生 IP）"
-  echo "  2. CF WARP 出站（warp —— 自动分配就近 CF 净网 IP）"
-  echo "  3. CF WARP 美国出口（warp-us —— 需本机有公网 IPv6，走 NAT64）"
-  echo "  4. CF WARP 荷兰出口（warp-nl —— 需本机有公网 IPv6，走 NAT64）"
+  echo "  2. CF WARP 就近出站（warp —— 自动分配就近 CF 净网 IP）"
+  echo "  3. CF WARP 荷兰出口（warp-nl —— 需本机有公网 IPv6，走欧洲 NAT64）"
+  echo "  4. 自定义任意地区落地（custom —— 填入指定地区的 SOCKS5 或 HTTP 代理）"
   echo "  5. 重置 WARP 账号密钥（IP 被风控时换新账号）"
   local c
   c=$(ask "请选择" "")
@@ -881,18 +892,16 @@ manage_warp_out() {
       info "已切换为 CF WARP 就近出站。"
       ;;
     3)
-      [ -n "$(ipv6_addr)" ] || die "本机没有公网 IPv6，无法使用 NAT64 切换地区。"
-      register_warp
-      state_set WARP_MODE "warp-us"
-      reload_all_nodes
-      info "已切换为 CF WARP 美国出口。"
-      ;;
-    4)
-      [ -n "$(ipv6_addr)" ] || die "本机没有公网 IPv6，无法使用 NAT64 切换地区。"
+      [ -n "$(ipv6_addr)" ] || die "本机没有公网 IPv6，无法使用荷兰 NAT64 出口。"
       register_warp
       state_set WARP_MODE "warp-nl"
       reload_all_nodes
-      info "已切换为 CF WARP 荷兰出口。"
+      info "已切换为 CF WARP 荷兰（欧洲）出口。"
+      ;;
+    4)
+      setup_custom_outbound
+      reload_all_nodes
+      info "已切换为自定义地区落地出站（$(state_get OUT_HOST):$(state_get OUT_PORT)）。"
       ;;
     5)
       state_del WARP_PRIV; state_del WARP_V4; state_del WARP_V6
@@ -939,7 +948,7 @@ show_links() {
   v4=$(ipv4_addr); v6=$(ipv6_addr)
   tag=$(hostname -s)
   [ -n "$v4" ] && info "IPv4：$v4"
-  [ -n "$v6" ] && info "IPv6：$v6（只有在有 IPv6 的网络里才能连，例如手机 5G）"
+  [ -n "$v6" ] && info "IPv6：$v6"
   echo
 
   if [ -n "$(state_get REALITY_PORT)" ]; then
@@ -960,14 +969,7 @@ show_links() {
   printf '%s\n' "$out"
   if [ -n "$(state_get HY2_FP)" ]; then
     info "Hy2 证书指纹（SHA-256，可公开）：$(state_get HY2_FP)"
-    info "  手机 v2rayNG 填到“证书指纹”后可关掉“跳过证书验证”。"
   fi
-  cat <<EOF
-
-客户端提示：
-  v2rayN 里 Hy2 节点的 Core 类型选 sing_box；Reality 和 CF 节点保持 Xray。
-  复制链接时只复制 vless:// 或 hysteria2:// 开头的部分，不要带前面的 [方括号说明]。
-EOF
   {
     printf '%s\n' "$out"
     [ -n "$(state_get HY2_FP)" ] && printf 'Hy2 证书指纹：%s\n' "$(state_get HY2_FP)"
@@ -1000,7 +1002,7 @@ status() {
   local s
   for s in lu-reality hysteria-server lu-cf ssh fail2ban; do
     if systemctl cat "$s.service" >/dev/null 2>&1; then
-      if systemctl is-active --quiet "$s"; then ok "$s 运行中"; else bad "$s 没有运行（journalctl -u $s -n 20 看原因）"; fi
+      if systemctl is-active --quiet "$s"; then ok "$s 运行中"; else bad "$s 没有运行"; fi
     fi
   done
 
@@ -1011,24 +1013,15 @@ status() {
   p=$(state_get CF_PORT);      [ -n "$p" ] && { port_in_use tcp "$p" && ok "CF 节点在监听 $p/tcp" || bad "CF 节点没在监听 $p/tcp"; }
   p=$(state_get SSH_PORT);     [ -n "$p" ] && { port_in_use tcp "$p" && ok "SSH 在监听 $p/tcp" || bad "SSH 没在监听 $p/tcp"; }
 
-  say "防火墙"
-  if ufw_on; then
-    ok "ufw 已启用"
-    ufw status | sed -n '/^--/,$p' | sed 's/^/    /'
-  else
-    bad "ufw 未启用（服务商后台若有防火墙，也要放行节点端口）"
-  fi
-
   say "系统"
   local cc
   cc=$(cat /proc/sys/net/ipv4/tcp_congestion_control)
-  [ "$cc" = "bbr" ] && ok "BBR 已开启" || bad "拥塞控制是 $cc，可在菜单开启 BBR"
+  [ "$cc" = "bbr" ] && ok "BBR 已开启" || bad "拥塞控制是 $cc"
   if swapon --show --noheadings 2>/dev/null | grep -q .; then ok "swap 已启用"; else bad "没有 swap"; fi
   if [ -n "$(ipv6_addr)" ]; then ok "公网 IPv6：$(ipv6_addr)"; else info "  没有公网 IPv6"; fi
   local wm; wm=$(state_get WARP_MODE); [ -n "$wm" ] || wm="direct"
   info "  当前出站模式：$wm"
-  if sshd -T 2>/dev/null | grep -q '^passwordauthentication no'; then ok "SSH 已禁用密码登录"; else bad "SSH 仍允许密码登录（菜单“收紧 SSH”）"; fi
-  [ -f /var/run/reboot-required ] && warn "系统提示需要重启（reboot）。"
+  if sshd -T 2>/dev/null | grep -q '^passwordauthentication no'; then ok "SSH 已禁用密码登录"; else bad "SSH 仍允许密码登录"; fi
   return 0
 }
 
@@ -1037,7 +1030,7 @@ uninstall() {
   echo "  1. Reality"
   echo "  2. Hysteria2"
   echo "  3. CF 节点"
-  echo "  4. 全部节点（SSH 设置、防火墙、swap 保留）"
+  echo "  4. 全部节点"
   local c r=0 h=0 f=0 k
   c=$(ask "选择" "")
   case "$c" in
@@ -1069,7 +1062,7 @@ uninstall() {
     rm -f /etc/systemd/system/lu-cf.service "$LU_DIR/cf.json"
     if [ -n "$(state_get CF_PORT)" ]; then fw_delete "$(state_get CF_PORT)/tcp"; fi
     for k in CF_PORT CF_UUID CF_PATH CF_DOMAIN; do state_del "$k"; done
-    info "CF 节点已卸载（源证书保留在 $LU_DIR，可手动删除）。"
+    info "CF 节点已卸载。"
   fi
   systemctl daemon-reload
 }
@@ -1083,9 +1076,6 @@ install_self() {
   if [ -f "$src" ] && [ "$(readlink -f "$src")" != "$LU_DIR/lu.sh" ]; then
     install -m 700 "$src" "$LU_DIR/lu.sh"
   elif [ ! -f "$LU_DIR/lu.sh" ]; then
-    case "$SCRIPT_URL" in
-      *你的用户名*) return 0 ;;
-    esac
     curl -fsSL "$SCRIPT_URL" -o "$LU_DIR/lu.sh.tmp" 2>/dev/null \
       && bash -n "$LU_DIR/lu.sh.tmp" \
       && install -m 700 "$LU_DIR/lu.sh.tmp" "$LU_DIR/lu.sh"
@@ -1099,12 +1089,9 @@ install_self() {
 
 update_self() {
   say "更新本脚本"
-  case "$SCRIPT_URL" in
-    *你的用户名*) die "脚本开头的 SCRIPT_URL 还没改成你自己的 GitHub 地址。" ;;
-  esac
   local tmp
   tmp=$(mktemp)
-  curl -fsSL "$SCRIPT_URL" -o "$tmp" || die "下载失败：$SCRIPT_URL"
+  curl -fsSL "${SCRIPT_URL}?t=$(date +%s)" -o "$tmp" || die "下载失败：$SCRIPT_URL"
   bash -n "$tmp" || die "下载的脚本有语法错误，没有替换。"
   install -m 700 "$tmp" "$LU_DIR/lu.sh"
   rm -f "$tmp"
@@ -1122,14 +1109,6 @@ all_in_one() {
   install_reality
   install_hy2
   show_links
-  cat <<EOF
-
-${c_cyn}接下来：${c_off}
-1. 另开窗口测试新用户登录（上面有命令）。
-2. 客户端导入链接、测通节点。
-3. 都没问题后，输入 lu 选“收紧 SSH”。
-4. 服务商后台如果有防火墙（Lightsail、AWS 安全组等），记得放行节点端口。
-EOF
   reboot_hint
 }
 
@@ -1138,7 +1117,7 @@ EOF
 # ---------------------------------------------------------------------
 run() {
   ( set -Eeuo pipefail
-    trap 'err "第 $LINENO 行的命令出错，本项操作已停止。上面是出错信息。"' ERR
+    trap 'err "第 $LINENO 行的命令出错，本项操作已停止。"' ERR
     "$@" )
 }
 
@@ -1159,7 +1138,7 @@ ${c_cyn}========== lu 节点脚本 v$VERSION ==========${c_off}
 10. 卸载节点
 11. 加 swap + 开启 BBR
 12. 更新本脚本
-13. 配置 / 切换 CF 出站 (WARP)
+13. 配置 / 切换节点出站出口
 0. 退出
 EOF
     local c
