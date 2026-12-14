@@ -4,7 +4,8 @@
 #
 #  功能：swap、系统更新、新用户与 SSH 加固、防火墙、fail2ban、BBR、
 #        VLESS Reality、Hysteria2、套 Cloudflare 的 VLESS XHTTP、
-#        节点链接（含 IPv6）、改端口、状态检查、收紧 SSH、卸载。
+#        CF WARP 出站切换、节点链接（含 IPv6）、改端口、状态检查、
+#        收紧 SSH、卸载。
 #
 #  运行方式（先 sudo -i 切到 root）：
 #    bash <(curl -fsSL 你的脚本地址)
@@ -16,7 +17,7 @@
 
 # 改成你自己 GitHub 仓库里这个文件的 Raw 地址（用于“更新本脚本”）
 SCRIPT_URL="https://raw.githubusercontent.com/LLQ148/vps/main/lu.sh"
-VERSION="1.0.3"
+VERSION="1.0.4"
 
 LU_DIR=/etc/lu
 STATE=$LU_DIR/state
@@ -194,9 +195,6 @@ EOF
 # ---------------------------------------------------------------------
 # SSH 加固
 # ---------------------------------------------------------------------
-# 删除某项的所有旧行（含注释掉的），在文件第一行写入新值。
-# sshd 以最先读到的值为准，写在第一行可以压过后面的设置和 Include 的文件。
-# 只删除第一个 Match 块之前的全局设置，Match 块里的规则不动
 sshd_del_key() {
   local tmp
   tmp=$(mktemp)
@@ -314,7 +312,6 @@ ssh_base() {
   ufw default allow outgoing >/dev/null
   ufw allow 22/tcp >/dev/null
   ufw allow "$port/tcp" >/dev/null
-  # 已装好的节点端口一并放行，避免开启防火墙后节点断掉
   local p
   for p in "$(state_get REALITY_PORT)/tcp" "$(state_get HY2_PORT)/udp" "$(state_get CF_PORT)/tcp"; do
     case "$p" in /*) ;; *) ufw allow "$p" >/dev/null ;; esac
@@ -350,9 +347,9 @@ ssh_lockdown() {
 
   cat <<EOF
 将要做的改动：
-  - 只保留 SSH 端口 $port，关闭 22
-  - 禁止 root 登录
-  - 禁止密码登录，只能用密钥
+- 只保留 SSH 端口 $port，关闭 22
+- 禁止 root 登录
+- 禁止密码登录，只能用密钥
 以后登录：ssh -p $port $user@服务器IP
 确认你已经在另一个窗口用 $user 登录成功、并且 sudo whoami 输出 root。
 EOF
@@ -383,7 +380,6 @@ install_xray_core() {
   say "安装 Xray（官方脚本）"
   bash -c "$(curl -fsSL https://github.com/XTLS/Xray-install/raw/main/install-release.sh)" @ install
   [ -x "$XRAY_BIN" ] || die "Xray 安装失败。"
-  # 官方脚本自带的 xray.service 不用，节点由 lu-* 服务各自运行
   systemctl disable --now xray >/dev/null 2>&1 || true
 }
 
@@ -438,7 +434,6 @@ start_unit() {
 
 # 解析 xray x25519 的输出（兼容新旧两种格式）
 parse_x25519() {
-  # $1 = 输出内容；$2 = private | public
   if [ "$2" = "private" ]; then
     printf '%s\n' "$1" | awk -F': *' 'tolower($1) ~ /private/ {print $2; exit}'
   else
@@ -446,11 +441,53 @@ parse_x25519() {
   fi
 }
 
+# 生成 Xray 的 outbounds JSON 片段（支持直连和 CF WARP）
+xray_outbound_json() {
+  local mode endpoint priv v4 v6
+  mode=$(state_get WARP_MODE)
+  priv=$(state_get WARP_PRIV)
+  v4=$(state_get WARP_V4)
+  v6=$(state_get WARP_V6)
+
+  if [ -z "$mode" ] || [ "$mode" = "direct" ] || [ -z "$priv" ]; then
+    cat <<EOF
+  "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
+EOF
+    return 0
+  fi
+
+  case "$mode" in
+    warp-us) endpoint="[2602:fc59:b0:64::a29f:c702]:2408" ;;
+    warp-nl) endpoint="[2a02:898:146:64::a29f:c702]:2408" ;;
+    *)       endpoint="engage.cloudflareclient.com:2408" ;;
+  esac
+
+  cat <<EOF
+  "outbounds": [
+    {
+      "protocol": "wireguard",
+      "tag": "warp-out",
+      "settings": {
+        "secretKey": "$priv",
+        "address": [ "$v4/32", "$v6/128" ],
+        "peers": [
+          {
+            "publicKey": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+            "endpoint": "$endpoint"
+          }
+        ],
+        "mtu": 1280
+      }
+    },
+    { "protocol": "freedom", "tag": "direct" }
+  ]
+EOF
+}
+
 # ---------------------------------------------------------------------
 # VLESS Reality
 # ---------------------------------------------------------------------
 reality_config() {
-  # $1 = target 字段名（target 或 dest）
   local port uuid priv sid sni
   port=$(state_get REALITY_PORT); uuid=$(state_get REALITY_UUID)
   priv=$(state_get REALITY_PRIV); sid=$(state_get REALITY_SID); sni=$(state_get REALITY_SNI)
@@ -478,7 +515,7 @@ reality_config() {
       "sniffing": { "enabled": true, "destOverride": [ "http", "tls", "quic" ] }
     }
   ],
-  "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
+$(xray_outbound_json)
 }
 EOF
 }
@@ -527,6 +564,12 @@ install_reality() {
 # Hysteria2
 # ---------------------------------------------------------------------
 hy2_config() {
+  local mode endpoint priv v4 v6
+  mode=$(state_get WARP_MODE)
+  priv=$(state_get WARP_PRIV)
+  v4=$(state_get WARP_V4)
+  v6=$(state_get WARP_V6)
+
   cat > "$HY2_DIR/config.yaml" <<EOF
 listen: :$(state_get HY2_PORT)
 tls:
@@ -541,6 +584,32 @@ masquerade:
     url: https://$(state_get HY2_SNI)
     rewriteHost: true
 EOF
+
+  if [ -n "$mode" ] && [ "$mode" != "direct" ] && [ -n "$priv" ]; then
+    case "$mode" in
+      warp-us) endpoint="[2602:fc59:b0:64::a29f:c702]:2408" ;;
+      warp-nl) endpoint="[2a02:898:146:64::a29f:c702]:2408" ;;
+      *)       endpoint="engage.cloudflareclient.com:2408" ;;
+    esac
+    cat >> "$HY2_DIR/config.yaml" <<EOF
+outbounds:
+  - name: warp-out
+    type: wireguard
+    wireguard:
+      privateKey: $priv
+      peers:
+        - publicKey: bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=
+          endpoint: $endpoint
+      addresses:
+        - $v4/32
+        - $v6/128
+      mtu: 1280
+acl:
+  inline:
+    - warp-out(all)
+EOF
+  fi
+
   if id hysteria >/dev/null 2>&1; then
     chown hysteria "$HY2_DIR/config.yaml" "$HY2_DIR/server.crt" "$HY2_DIR/server.key"
   fi
@@ -562,7 +631,6 @@ install_hy2() {
   command -v hysteria >/dev/null 2>&1 || die "Hysteria2 安装失败。"
 
   mkdir -p "$HY2_DIR"
-  # 证书必须带 subjectAltName，否则 sing-box 等客户端固定证书时会校验失败
   if [ ! -s "$HY2_DIR/server.crt" ] || [ ! -s "$HY2_DIR/server.key" ] \
      || ! openssl x509 -noout -ext subjectAltName -in "$HY2_DIR/server.crt" 2>/dev/null | grep -q "DNS:$sni"; then
     openssl req -x509 -nodes -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
@@ -570,7 +638,6 @@ install_hy2() {
       -addext "subjectAltName=DNS:$sni" -days 3650 2>/dev/null
     info "已生成自签证书（10 年，含 subjectAltName）。客户端如果固定过旧证书，需要重新获取。"
   fi
-  # 密码只用十六进制，避免 / + = 等符号让链接导入失败
   if ! printf '%s' "$(state_get HY2_PASS)" | grep -Eq '^[0-9a-f]{16,}$'; then
     state_set HY2_PASS "$(rand_hex 12)"
   fi
@@ -637,7 +704,7 @@ cf_config() {
       "sniffing": { "enabled": true, "destOverride": [ "http", "tls", "quic" ] }
     }
   ],
-  "outbounds": [ { "protocol": "freedom", "tag": "direct" } ]
+$(xray_outbound_json)
 }
 EOF
 }
@@ -646,10 +713,10 @@ install_cf() {
   say "安装 CF 节点（VLESS + XHTTP + TLS，经 Cloudflare 中转）"
   cat <<EOF
 准备工作（在 Cloudflare 后台）：
-  1. DNS 加一条 A 记录（如 hd）指向本机 IPv4，橙色云朵打开；
+1. DNS 加一条 A 记录（如 hd）指向本机 IPv4，橙色云朵打开；
      只有 IPv6 的机器就加 AAAA 记录指向本机 IPv6。
-  2. SSL/TLS 模式设为“完全（严格）”。
-  3. SSL/TLS → 源服务器 → 创建证书（保持默认），页面先别关。
+2. SSL/TLS 模式设为“完全（严格）”。
+3. SSL/TLS → 源服务器 → 创建证书（保持默认），页面先别关。
 注意：用 Cloudflare 跑代理违反它的服务条款，账号有被封的可能。
 EOF
   confirm_yes "准备好了吗？" || { info "已取消。"; return 0; }
@@ -688,6 +755,128 @@ EOF
   fw_allow "$port/tcp"
   start_unit lu-cf
   info "关掉代理用浏览器打开 https://$domain:$port$(state_get CF_PATH) ，显示 404 或空白说明通了；显示 CF 错误页 521/522/525 见教程排障表。"
+}
+
+# ---------------------------------------------------------------------
+# Cloudflare WARP 出站配置与切换
+# ---------------------------------------------------------------------
+register_warp() {
+  if [ -n "$(state_get WARP_PRIV)" ] && [ -n "$(state_get WARP_V4)" ]; then
+    info "已有 WARP 账号密钥，直接复用。"
+    return 0
+  fi
+  say "向 Cloudflare 注册免费 WARP 账号"
+  command -v python3 >/dev/null 2>&1 || apt-get -y install python3
+
+  local priv pub res v4 v6
+  if [ -x "$XRAY_BIN" ]; then
+    local out
+    out=$("$XRAY_BIN" x25519)
+    priv=$(parse_x25519 "$out" private)
+    pub=$(parse_x25519 "$out" public)
+  else
+    # 兜底：未安装 Xray 时使用 python3 cryptography 生成 WireGuard 密钥对
+    local kp
+    kp=$(python3 -c "
+import base64
+from cryptography.hazmat.primitives.asymmetric import x25519
+from cryptography.hazmat.primitives import serialization
+k = x25519.X25519PrivateKey.generate()
+priv = base64.b64encode(k.private_bytes(serialization.Encoding.Raw, serialization.PrivateFormat.Raw, serialization.NoEncryption())).decode()
+pub = base64.b64encode(k.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)).decode()
+print(priv, pub)
+" 2>/dev/null) || die "生成密钥失败，请先安装任意一个节点（如 Reality 或 Hy2）。"
+    priv=$(printf '%s' "$kp" | awk '{print $1}')
+    pub=$(printf '%s' "$kp" | awk '{print $2}')
+  fi
+  [ -n "$priv" ] && [ -n "$pub" ] || die "WARP 密钥生成失败。"
+
+  res=$(curl -fsSL -X POST "https://api.cloudflareclient.com/v0a2158/reg" \
+    -H "User-Agent: okhttp/3.12.1" \
+    -H "CF-Client-Version: a-6.10-2158" \
+    -H "Content-Type: application/json" \
+    -d "{\"key\":\"${pub}\",\"install_id\":\"\",\"fcm_token\":\"\",\"warp_enabled\":true,\"tos\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"type\":\"Android\",\"locale\":\"en_US\"}") || die "WARP 注册请求失败，请检查网络连接。"
+
+  v4=$(printf '%s' "$res" | python3 -c "import sys,json; print(json.load(sys.stdin)['config']['interface']['addresses']['v4'])" 2>/dev/null)
+  v6=$(printf '%s' "$res" | python3 -c "import sys,json; print(json.load(sys.stdin)['config']['interface']['addresses']['v6'])" 2>/dev/null)
+  [ -n "$v4" ] && [ -n "$v6" ] || die "解析 WARP 分配的内网 IP 失败。"
+
+  state_set WARP_PRIV "$priv"
+  state_set WARP_V4 "$v4"
+  state_set WARP_V6 "$v6"
+  info "WARP 账号注册成功（内网 IP：$v4 / $v6）。"
+}
+
+reload_all_nodes() {
+  if [ -n "$(state_get REALITY_PORT)" ]; then
+    reality_config target
+    xray_test "$LU_DIR/reality.json" || reality_config dest
+    systemctl restart lu-reality
+    info "已重载 Reality 出站配置。"
+  fi
+  if [ -n "$(state_get CF_PORT)" ]; then
+    cf_config
+    xray_test "$LU_DIR/cf.json"
+    systemctl restart lu-cf
+    info "已重载 CF 节点出站配置。"
+  fi
+  if [ -n "$(state_get HY2_PORT)" ]; then
+    hy2_config
+    systemctl restart hysteria-server.service
+    info "已重载 Hysteria2 出站配置。"
+  fi
+}
+
+manage_warp_out() {
+  say "配置 / 切换 CF 出站 (WARP)"
+  local cur
+  cur=$(state_get WARP_MODE); [ -n "$cur" ] || cur="direct"
+  info "当前全局出站模式：$cur"
+  echo
+  echo "  1. 直连出站（direct —— 恢复 VPS 原生 IP）"
+  echo "  2. CF WARP 出站（warp —— 自动分配就近 CF 净网 IP）"
+  echo "  3. CF WARP 美国出口（warp-us —— 需本机有公网 IPv6，走 NAT64）"
+  echo "  4. CF WARP 荷兰出口（warp-nl —— 需本机有公网 IPv6，走 NAT64）"
+  echo "  5. 重置 WARP 账号密钥（IP 被风控时换新账号）"
+  local c
+  c=$(ask "请选择" "")
+  case "$c" in
+    1)
+      state_set WARP_MODE "direct"
+      reload_all_nodes
+      info "已切回 VPS 原生直连出站。"
+      ;;
+    2)
+      register_warp
+      state_set WARP_MODE "warp"
+      reload_all_nodes
+      info "已切换为 CF WARP 就近出站。"
+      ;;
+    3)
+      [ -n "$(ipv6_addr)" ] || die "本机没有公网 IPv6，无法使用 NAT64 切换地区。"
+      register_warp
+      state_set WARP_MODE "warp-us"
+      reload_all_nodes
+      info "已切换为 CF WARP 美国出口。"
+      ;;
+    4)
+      [ -n "$(ipv6_addr)" ] || die "本机没有公网 IPv6，无法使用 NAT64 切换地区。"
+      register_warp
+      state_set WARP_MODE "warp-nl"
+      reload_all_nodes
+      info "已切换为 CF WARP 荷兰出口。"
+      ;;
+    5)
+      state_del WARP_PRIV; state_del WARP_V4; state_del WARP_V6
+      register_warp
+      [ "$(state_get WARP_MODE)" = "direct" ] || [ -z "$(state_get WARP_MODE)" ] && state_set WARP_MODE "warp"
+      reload_all_nodes
+      info "已重新生成 WARP 账号并应用。"
+      ;;
+    *)
+      info "已取消。"
+      ;;
+  esac
 }
 
 # ---------------------------------------------------------------------
@@ -808,6 +997,8 @@ status() {
   [ "$cc" = "bbr" ] && ok "BBR 已开启" || bad "拥塞控制是 $cc，可在菜单开启 BBR"
   if swapon --show --noheadings 2>/dev/null | grep -q .; then ok "swap 已启用"; else bad "没有 swap"; fi
   if [ -n "$(ipv6_addr)" ]; then ok "公网 IPv6：$(ipv6_addr)"; else info "  没有公网 IPv6"; fi
+  local wm; wm=$(state_get WARP_MODE); [ -n "$wm" ] || wm="direct"
+  info "  当前出站模式：$wm"
   if sshd -T 2>/dev/null | grep -q '^passwordauthentication no'; then ok "SSH 已禁用密码登录"; else bad "SSH 仍允许密码登录（菜单“收紧 SSH”）"; fi
   [ -f /var/run/reboot-required ] && warn "系统提示需要重启（reboot）。"
   return 0
@@ -906,10 +1097,10 @@ all_in_one() {
   cat <<EOF
 
 ${c_cyn}接下来：${c_off}
-  1. 另开窗口测试新用户登录（上面有命令）。
-  2. 客户端导入链接、测通节点。
-  3. 都没问题后，输入 lu 选“收紧 SSH”。
-  4. 服务商后台如果有防火墙（Lightsail、AWS 安全组等），记得放行节点端口。
+1. 另开窗口测试新用户登录（上面有命令）。
+2. 客户端导入链接、测通节点。
+3. 都没问题后，输入 lu 选“收紧 SSH”。
+4. 服务商后台如果有防火墙（Lightsail、AWS 安全组等），记得放行节点端口。
 EOF
   reboot_hint
 }
@@ -917,7 +1108,6 @@ EOF
 # ---------------------------------------------------------------------
 # 菜单
 # ---------------------------------------------------------------------
-# 在子 shell 里运行一个操作：出错立即停止该操作，回到菜单
 run() {
   ( set -Eeuo pipefail
     trap 'err "第 $LINENO 行的命令出错，本项操作已停止。上面是出错信息。"' ERR
@@ -929,22 +1119,23 @@ menu() {
     clear 2>/dev/null || true
     cat <<EOF
 ${c_cyn}========== lu 节点脚本 v$VERSION ==========${c_off}
- 1. 一键安装（swap + 系统更新 + SSH 加固 + BBR + Reality + Hy2）
- 2. 系统初始化 + SSH 加固（单独执行）
- 3. 安装 / 重装 Reality
- 4. 安装 / 重装 Hysteria2
- 5. 安装 / 重装 CF 节点（需要 Cloudflare 域名）
- 6. 查看节点链接
- 7. 修改节点端口
- 8. 状态检查
- 9. 收紧 SSH（新用户测通后再用）
+1. 一键安装（swap + 系统更新 + SSH 加固 + BBR + Reality + Hy2）
+2. 系统初始化 + SSH 加固（单独执行）
+3. 安装 / 重装 Reality
+4. 安装 / 重装 Hysteria2
+5. 安装 / 重装 CF 节点（需要 Cloudflare 域名）
+6. 查看节点链接
+7. 修改节点端口
+8. 状态检查
+9. 收紧 SSH（新用户测通后再用）
 10. 卸载节点
 11. 加 swap + 开启 BBR
 12. 更新本脚本
- 0. 退出
+13. 配置 / 切换 CF 出站 (WARP)
+0. 退出
 EOF
     local c
-    read -r -p "请输入选择 [0-12]: " c || exit 0
+    read -r -p "请输入选择 [0-13]: " c || exit 0
     case "$c" in
       1)  run all_in_one ;;
       2)  run ssh_base ;;
@@ -958,6 +1149,7 @@ EOF
       10) run uninstall ;;
       11) run setup_swap && run enable_bbr ;;
       12) run update_self ;;
+      13) run manage_warp_out ;;
       0)  exit 0 ;;
       *)  warn "没有这个选项。" ;;
     esac
